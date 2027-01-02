@@ -6732,3 +6732,97 @@ fn smooth_stop2_curve() {
     // "slow stop" means value > linear at t=0.5 (ease-out shape)
     assert!(smooth_stop2(0.5_f32, 0.0_f32, 1.0_f32, 1.0_f32) > 0.5);
 }
+
+// ---- GJK / OBB parity across matrix types, precisions, and simplex paths ----
+
+#[test]
+fn gjk_obb_parity_across_types_and_simplex_paths() {
+    let corners_f32 = [
+        vec3f(-1.0, -1.0, -1.0),
+        vec3f( 1.0, -1.0, -1.0),
+        vec3f( 1.0,  1.0, -1.0),
+        vec3f(-1.0,  1.0, -1.0),
+        vec3f(-1.0, -1.0,  1.0),
+        vec3f( 1.0, -1.0,  1.0),
+        vec3f( 1.0,  1.0,  1.0),
+        vec3f(-1.0,  1.0,  1.0),
+    ];
+
+    // Check obb_vs_obb and aabb_vs_obb match direct gjk_3d across rotated, overlapping,
+    // and separated Mat4f, Mat34f, and Mat4d boxes.
+    let offsets = [
+        (vec3f(0.0, 0.0, 0.0), true),
+        (vec3f(1.2, 0.6, -0.5), true),
+        (vec3f(-1.1, 0.8, 0.9), true),
+        (vec3f(0.3, -1.3, 0.7), true),
+        (vec3f(3.8, 0.2, -0.4), false),
+        (vec3f(-0.5, 4.1, 0.3), false),
+        (vec3f(0.2, -0.4, -3.9), false),
+        (vec3f(2.5, 2.5, 2.5), false),
+    ];
+
+    for (idx, (off, expected)) in offsets.iter().enumerate() {
+        let a = idx as f32 * 0.37;
+        let b = idx as f32 * 0.53;
+        let obb0 = Mat4f::from_x_rotation(a) * Mat4f::from_y_rotation(b);
+        let obb1 = Mat4f::from_translation(*off)
+            * Mat4f::from_y_rotation(a + 0.4)
+            * Mat4f::from_z_rotation(b + 0.2);
+
+        let v0: Vec<Vec3f> = corners_f32.iter().map(|&c| obb0 * c).collect();
+        let v1: Vec<Vec3f> = corners_f32.iter().map(|&c| obb1 * c).collect();
+
+        assert_eq!(obb_vs_obb(obb0, obb1), *expected);
+        assert_eq!(obb_vs_obb(obb0, obb1), gjk_3d(v0, v1));
+        assert_eq!(obb_vs_obb(Mat34f::from(obb0), Mat34f::from(obb1)), *expected);
+        assert_eq!(obb_vs_obb(Mat4d::from(obb0), Mat4d::from(obb1)), *expected);
+
+        let aabb_min = vec3f(-1.0, -1.0, -1.0);
+        let aabb_max = vec3f( 1.0,  1.0,  1.0);
+        let aabb_verts = vec![
+            aabb_min,
+            vec3f(aabb_min.x, aabb_min.y, aabb_max.z),
+            vec3f(aabb_max.x, aabb_min.y, aabb_min.z),
+            vec3f(aabb_max.x, aabb_min.y, aabb_max.z),
+            vec3f(aabb_min.x, aabb_max.y, aabb_min.z),
+            vec3f(aabb_min.x, aabb_max.y, aabb_max.z),
+            vec3f(aabb_max.x, aabb_max.y, aabb_min.z),
+            aabb_max,
+        ];
+        let obb_verts: Vec<Vec3f> = corners_f32.iter().map(|&c| obb1 * c).collect();
+        assert_eq!(
+            aabb_vs_obb(aabb_min, aabb_max, obb1),
+            gjk_3d(aabb_verts, obb_verts)
+        );
+        assert_eq!(
+            aabb_vs_obb(aabb_min, aabb_max, Mat34f::from(obb1)),
+            aabb_vs_obb(aabb_min, aabb_max, obb1)
+        );
+    }
+
+    // 2D GJK simplex evolution across rotated polygons in f32 and f64
+    let make_poly = |cx: f32, cy: f32, r: f32, sides: usize, phase: f32| -> Vec<Vec2f> {
+        (0..sides)
+            .map(|k| {
+                let t = phase + 2.0 * std::f32::consts::PI * (k as f32) / (sides as f32);
+                vec2f(cx + r * t.cos(), cy + r * t.sin())
+            })
+            .collect()
+    };
+
+    let cases_2d = [
+        ((0.0, 0.0, 1.0, 5, 0.1), (0.8, 0.5, 1.0, 6, 0.4), true),
+        ((0.0, 0.0, 1.0, 7, 0.2), (-0.7, -0.9, 1.0, 5, 0.9), true),
+        ((0.0, 0.0, 1.0, 6, 0.3), (2.5, 0.2, 1.0, 6, 0.1), false),
+        ((0.0, 0.0, 1.0, 8, 0.5), (-0.4, 2.6, 1.0, 5, 0.7), false),
+    ];
+    for (p0, p1, expected) in cases_2d {
+        let h0 = make_poly(p0.0, p0.1, p0.2, p0.3, p0.4);
+        let h1 = make_poly(p1.0, p1.1, p1.2, p1.3, p1.4);
+        let h0d: Vec<Vec2d> = h0.iter().map(|v| Vec2d::new(v.x as f64, v.y as f64)).collect();
+        let h1d: Vec<Vec2d> = h1.iter().map(|v| Vec2d::new(v.x as f64, v.y as f64)).collect();
+        assert_eq!(gjk_2d(h0.clone(), h1.clone()), expected);
+        assert_eq!(convex_hull_vs_convex_hull(h0, h1), expected);
+        assert_eq!(gjk_2d(h0d, h1d), expected);
+    }
+}
