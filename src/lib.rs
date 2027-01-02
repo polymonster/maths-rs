@@ -1074,7 +1074,7 @@ pub fn aabb_vs_obb<T: Number + Float + SignedNumber + SignedNumberOps<T> + Numbe
     ];
 
     // aabb
-    let verts0 = vec![
+    let verts0 = [
         aabb_min,
         Vec3::<T>::new(aabb_min.x, aabb_min.y, aabb_max.z),
         Vec3::<T>::new(aabb_max.x, aabb_min.y, aabb_min.z),
@@ -1086,12 +1086,9 @@ pub fn aabb_vs_obb<T: Number + Float + SignedNumber + SignedNumberOps<T> + Numbe
     ];
 
     // obb from corners
-    let mut verts1 = Vec::new();
-    for corner in corners {
-        verts1.push(obb * corner);
-    }
+    let verts1 = corners.map(|corner| obb * corner);
 
-    gjk_3d(verts0, verts1)
+    gjk_3d_slice(&verts0, &verts1)
 }
 
 /// returns true if the sphere with centre `s0` and radius `r0` overlaps obb defined by matrix `obb`, where the matrix
@@ -1117,17 +1114,10 @@ pub fn obb_vs_obb<T: Number + Float + SignedNumber + SignedNumberOps<T> + Number
     ];
 
     // obb from corners
-    let mut verts0 = Vec::new();
-    for corner in corners {
-        verts0.push(obb0 * corner);
-    }
+    let verts0 = corners.map(|corner| obb0 * corner);
+    let verts1 = corners.map(|corner| obb1 * corner);
 
-    let mut verts1 = Vec::new();
-    for corner in corners {
-        verts1.push(obb1 * corner);
-    }
-
-    gjk_3d(verts0, verts1)
+    gjk_3d_slice(&verts0, &verts1)
 }
 
 /// returns true if the capsule `cp0-cp1` with radius `cr0` overlaps the capsule `cp2-cp3` with radius `cr1`
@@ -2012,8 +2002,50 @@ pub fn gjk_mesh_support_function<T: Float + FloatOps<T> + NumberOps<T> + SignedN
     fp0 - fp1
 }
 
+/// fixed-capacity stack simplex for GJK (at most 3 points in 2D, 4 in 3D)
+struct Simplex<V: Copy, const N: usize> {
+    points: [V; N],
+    len: usize,
+}
+
+impl<V: Copy, const N: usize> Simplex<V, N> {
+    #[inline]
+    fn new(first: V) -> Self {
+        Self {
+            points: [first; N],
+            len: 1,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn push(&mut self, point: V) {
+        self.points[self.len] = point;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn remove(&mut self, index: usize) {
+        self.points.copy_within(index + 1..self.len, index);
+        self.len -= 1;
+    }
+}
+
+impl<V: Copy, const N: usize> std::ops::Index<usize> for Simplex<V, N> {
+    type Output = V;
+
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        &self.points[index]
+    }
+}
+
 /// simplex evolution for 2d mesh overlaps using gjk
-fn handle_simplex_2d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumberOps<T>, V: VecN<T> + VecFloatOps<T> + Triple<T>> (simplex: &mut Vec<V>, dir: &mut V) -> bool {
+fn handle_simplex_2d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumberOps<T>, V: VecN<T> + VecFloatOps<T> + Triple<T>> (simplex: &mut Simplex<V, 3>, dir: &mut V) -> bool {
     match simplex.len() {
         2 => {
             let a = simplex[1];
@@ -2067,7 +2099,7 @@ pub fn gjk_2d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumbe
     dir = normalize(-support);
 
     // iterative build and test simplex
-    let mut simplex = vec![support];
+    let mut simplex = Simplex::<V, 3>::new(support);
 
     let max_iters = 32;
     for _i in 0..max_iters {
@@ -2093,7 +2125,7 @@ pub fn convex_hull_vs_convex_hull<T: Float + FloatOps<T> + NumberOps<T> + Signed
 }
 
 /// simplex evolution for 3d mesh overlaps
-fn handle_simplex_3d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumberOps<T>, V: VecN<T> + VecFloatOps<T> + Triple<T> + Cross<T>> (simplex: &mut Vec<V>, dir: &mut V) -> bool {
+fn handle_simplex_3d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumberOps<T>, V: VecN<T> + VecFloatOps<T> + Triple<T> + Cross<T>> (simplex: &mut Simplex<V, 4>, dir: &mut V) -> bool {
     match simplex.len() {
         2 => {
             let a = simplex[1];
@@ -2186,21 +2218,20 @@ fn handle_simplex_3d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + Sign
     }
 }
 
-/// returns true if the 3D convex hull `convex0` overlaps with `convex1` using the gjk algorithm
-pub fn gjk_3d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumberOps<T>, V: VecN<T> + FloatOps<T> + SignedNumberOps<T> + VecFloatOps<T> + Triple<T> + Cross<T>>(convex0: Vec<V>, convex1: Vec<V>) -> bool {
+fn gjk_3d_slice<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumberOps<T>, V: VecN<T> + FloatOps<T> + SignedNumberOps<T> + VecFloatOps<T> + Triple<T> + Cross<T>>(convex0: &[V], convex1: &[V]) -> bool {
     // implemented following details in this insightful video: https://www.youtube.com/watch?v=ajv46BSqcK4
 
     // start with arbitrary direction
     let mut dir = V::unit_x();
-    let support = gjk_mesh_support_function(&convex0, &convex1, dir);
+    let support = gjk_mesh_support_function(convex0, convex1, dir);
     dir = normalize(-support);
 
     // iterative build and test simplex
-    let mut simplex = vec![support];
+    let mut simplex = Simplex::<V, 4>::new(support);
 
     let max_iters = 32;
     for _i in 0..max_iters {
-        let a = gjk_mesh_support_function(&convex0, &convex1, dir);
+        let a = gjk_mesh_support_function(convex0, convex1, dir);
 
         if dot(a, dir) < T::zero() {
             return false;
@@ -2214,6 +2245,11 @@ pub fn gjk_3d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumbe
 
     // if we reach here we likely have got stuck in a simplex building loop, we assume the shapes are touching but not intersecting
     false
+}
+
+/// returns true if the 3D convex hull `convex0` overlaps with `convex1` using the gjk algorithm
+pub fn gjk_3d<T: Float + FloatOps<T> + NumberOps<T> + SignedNumber + SignedNumberOps<T>, V: VecN<T> + FloatOps<T> + SignedNumberOps<T> + VecFloatOps<T> + Triple<T> + Cross<T>>(convex0: Vec<V>, convex1: Vec<V>) -> bool {
+    gjk_3d_slice(&convex0, &convex1)
 }
 
 /// export float types and all functions for qick and easy integration
